@@ -1,132 +1,146 @@
-// Ember Clash — entry point. One clear job: the game loop, the screens
-// (title / fight / end), UI keys and the ?shot= staging hook.
+// Boot and the one loop: input is read every step, the match advances in
+// fixed 1/60 s steps (several in a slow frame, none in a fast one), and the
+// renderer paints what is there. The game moves between title, fight, paused
+// and match-over screens.
+//
+// ?shot=cover|clash|special|ko (with &seed=N) stages that scene instead of
+// running the loop, paints it twice and sets window.__shotReady for a
+// screenshot. window.__ember exposes the match for play-testing.
 
-import { VIEW_W, VIEW_H } from './config.js';
-import { Match } from './match.js';
-import { drawStage } from './stage.js';
-import { drawFighter, drawHud, drawBanner, drawTitle } from './render.js';
-import { readPlayer, consumePressed, installKeyboard, installMouse, P1_KEYS, P2_KEYS } from './input.js';
-import { ensureAudio, toggleMute, sfx, isMuted } from './audio.js';
-import { applyShot } from './shots.js';
+import { STEP } from './config.js';
+import { createAudio } from './audio.js';
+import { createInput, ACTION_CONFIRM, ACTION_CPU, ACTION_MUTE, ACTION_PAUSE, ACTION_REMATCH } from './input.js';
+import {
+  PHASE_MATCH_END,
+  createMatch, startMatch, updateMatch,
+} from './match.js';
+import { createRenderer, SCREEN_FIGHT, SCREEN_OVER, SCREEN_PAUSED, SCREEN_TITLE } from './render.js';
+import { stageShot } from './shots.js';
+
+/** The longest frame the loop catches up on; a longer stall is dropped. */
+const MAX_FRAME = 0.25;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : 7;
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-canvas.width = VIEW_W;
-canvas.height = VIEW_H;
+const status = document.getElementById('status');
+const audio = createAudio();
+const match = createMatch(audio);
+const renderer = createRenderer(canvas);
 
-const match = new Match();
-const params = new URLSearchParams(location.search);
-const shotName = params.get('shot');
+// Deterministic staging: the seed only steadies the ember drift.
+let seedState = seed === 0 ? 1 : seed;
+Math.random = (() => {
+  const original = Math.random;
+  if (!shot) return original;
+  return () => {
+    seedState = (seedState * 1664525 + 1013904223) >>> 0;
+    return seedState / 4294967296;
+  };
+})();
 
-// The shot driver (and any embed) reads the live game state from here.
-window.__game = { match, shot: shotName };
-window.__shotReady = false;
+/** The match, exposed so a play-test can read health, timer and phase. */
+window.__ember = { match, audio };
 
-function draw() {
-  ctx.save();
-  const off = match.particles.shakeOffset();
-  ctx.translate(off.x, off.y);
-  drawStage(ctx, match.clock, true);
-  // Projectiles under the fighters' fists, sparks above everything.
-  for (const proj of match.projectiles) proj.draw(ctx);
-  drawFighter(ctx, match.p1);
-  drawFighter(ctx, match.p2);
-  match.particles.draw(ctx);
-  ctx.restore();
+function runShot(name) {
+  const scene = stageShot(name, match);
+  let painted = 0;
+  function paint() {
+    renderer.draw(match, scene.screen);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
 
-  if (match.phase === 'title') {
-    drawTitle(ctx, match, match.cpuOn);
-  } else {
-    drawHud(ctx, match);
-    if (match.banner && match.phase !== 'shot' &&
-        (match.banner.until === Infinity || match.phaseFrame < match.banner.until)) {
-      const total = match.banner.until === Infinity ? 1 : Math.min(1, match.phaseFrame / 12);
-      drawBanner(ctx, match.banner.big, match.banner.sub, total);
+function runGame() {
+  const input = createInput(canvas);
+  let screen = SCREEN_TITLE;
+  let cpuEnabled = false;
+  let accumulator = 0;
+  let last = performance.now();
+
+  function announce(message) {
+    status.textContent = message;
+  }
+
+  function beginMatch() {
+    audio.unlock();
+    audio.playSelect();
+    startMatch(match, cpuEnabled);
+    screen = SCREEN_FIGHT;
+    announce(`Fight! KIRA against BRAM. ${cpuEnabled ? 'The computer plays BRAM.' : 'Two players.'}`);
+  }
+
+  function handleActions() {
+    const actions = input.takeActions();
+    if (actions & ACTION_MUTE) {
+      audio.setMuted(!audio.muted);
+      announce(audio.muted ? 'Muted.' : 'Sound on.');
     }
+    if (actions & ACTION_CPU && screen === SCREEN_TITLE) {
+      cpuEnabled = !cpuEnabled;
+      announce(cpuEnabled ? 'CPU opponent on: the computer plays BRAM.' : 'CPU opponent off: two players.');
+    }
+    if (actions & ACTION_CONFIRM) {
+      audio.unlock();
+      if (screen === SCREEN_TITLE) beginMatch();
+      else if (screen === SCREEN_OVER) beginMatch();
+      else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_FIGHT;
+        announce('Fighting.');
+      }
+    }
+    if (actions & ACTION_REMATCH && screen === SCREEN_OVER) beginMatch();
+    if (actions & ACTION_PAUSE) {
+      if (screen === SCREEN_FIGHT) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_FIGHT;
+        announce('Fighting.');
+      }
+    }
+    if (input.takeAnyKey()) audio.unlock();
   }
-  if (match.paused && match.phase !== 'title') {
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-    ctx.fillStyle = '#fff';
-    ctx.font = '900 54px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('PAUSED', VIEW_W / 2, VIEW_H / 2);
-    ctx.font = '400 20px system-ui, sans-serif';
-    ctx.fillText('P or Esc to resume', VIEW_W / 2, VIEW_H / 2 + 40);
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    handleActions();
+    if (screen === SCREEN_TITLE || screen === SCREEN_FIGHT) {
+      while (accumulator >= STEP) {
+        if (screen === SCREEN_TITLE) {
+          updateMatch(match, input);
+          input.endStep();
+        } else {
+          updateMatch(match, input);
+          if (match.phase === PHASE_MATCH_END) screen = SCREEN_OVER;
+        }
+        accumulator -= STEP;
+        if (screen !== SCREEN_TITLE && screen !== SCREEN_FIGHT) break;
+      }
+    } else {
+      accumulator = 0;
+    }
+    renderer.draw(match, screen);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === SCREEN_FIGHT) {
+      screen = SCREEN_PAUSED;
+      announce('Paused.');
+    }
+  });
+
+  announce('Ember Clash. Press Enter or click to start. C toggles the CPU opponent.');
+  requestAnimationFrame(frame);
 }
 
-function step() {
-  const in1 = readPlayer(P1_KEYS, match.p1.facing);
-  const in2 = readPlayer(P2_KEYS, match.p2.facing);
-  match.update(in1, in2);
-  consumePressed();
-}
-
-// Fixed 60 Hz timestep; rendering follows every animation frame.
-let acc = 0;
-let last = performance.now();
-function loop(now) {
-  acc += Math.min(100, now - last);
-  last = now;
-  while (acc >= 1000 / 60) {
-    step();
-    acc -= 1000 / 60;
-  }
-  draw();
-  requestAnimationFrame(loop);
-}
-
-function startFight() {
-  ensureAudio();
-  sfx.select();
-  match.startMatch();
-}
-
-installKeyboard((code) => {
-  ensureAudio();
-  if (code === 'Enter' || code === 'Space') {
-    if (match.phase === 'title') startFight();
-    else if (match.phase === 'matchEnd') startFight();
-  } else if (code === 'KeyC' && match.phase === 'title') {
-    match.cpuOn = !match.cpuOn;
-    sfx.select();
-  } else if (code === 'KeyM') {
-    match.muted = toggleMute();
-  } else if ((code === 'KeyP' || code === 'Escape') && match.phase !== 'title') {
-    match.paused = !match.paused;
-  } else if (code === 'KeyR' && match.phase === 'matchEnd') {
-    startFight();
-  } else if (code === 'KeyT') {
-    match.phase = 'title';
-    match.banner = null;
-    match.p1.resetRound(420, 1);
-    match.p2.resetRound(860, -1);
-  }
-});
-
-installMouse((mx, my) => {
-  ensureAudio();
-  if (match.phase === 'title') {
-    // Click the CPU line toggles CPU; anywhere else starts the fight.
-    const rect = canvas.getBoundingClientRect();
-    const x = (mx - rect.left) * (VIEW_W / rect.width);
-    const y = (my - rect.top) * (VIEW_H / rect.height);
-    if (y > 480 && y < 510) { match.cpuOn = !match.cpuOn; sfx.select(); return; }
-    startFight();
-  } else if (match.phase === 'matchEnd') {
-    startFight();
-  }
-});
-
-// Staged screenshot mode: freeze the match in the requested moment.
-if (shotName) {
-  match.clock = 0;
-  applyShot(match, shotName);
-} else {
-  // Title screen: both fighters idle on the stage behind the logo.
-  match.p1.resetRound(420, 1);
-  match.p2.resetRound(860, -1);
-}
-
-requestAnimationFrame(loop);
+if (shot) runShot(shot);
+else runGame();

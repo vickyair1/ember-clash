@@ -1,227 +1,347 @@
-// Ember Clash — the match. One clear job: rounds, the timer, strike and
-// projectile resolution, body push, KO and the win screen.
+// Match flow: rounds, the 60-second timer, banners, hit resolution, hitstop,
+// knockback, meter, and the win. One match is best of 3 rounds; a round ends
+// by K.O. or by time up, and the match ends when a fighter takes two rounds.
 
 import {
-  VIEW_W, ROUND_TIME, ROUNDS_TO_WIN, STAGE_LEFT, STAGE_RIGHT, GROUND_Y,
+  FIELD, FIGHTERS, KNOCKDOWN_FRAMES, MAX_HEALTH, MAX_METER,
+  ROUNDS_TO_WIN, ROUND_TIME_SECONDS,
 } from './config.js';
-import { Fighter } from './fighter.js';
-import { FIGHTERS } from './config.js';
-import { Projectile } from './projectiles.js';
-import { Particles } from './particles.js';
-import { CpuBrain } from './ai.js';
-import { sfx } from './audio.js';
+import {
+  STATE_ATTACK, STATE_BLOCKSTUN, STATE_HITSTUN, STATE_KNOCKDOWN,
+  STATE_KO, STATE_LAUNCHED, STATE_WIN,
+  createFighter, fighterAttackBox, fighterBodyBox, resetFighter,
+  updateFighter,
+} from './fighter.js';
+import {
+  createParticles, spawnBlockSpark, spawnClashBurst, spawnDamageNumber, spawnDust,
+  spawnEmber, spawnHitSpark, updateParticles,
+} from './particles.js';
+import {
+  createProjectiles, drawProjectiles, spawnFireball, updateProjectiles,
+} from './projectiles.js';
+import { createCpu, decideCpuInput } from './cpu.js';
 
-const INTRO_FRAMES = 70;   // "ROUND n"
-const FIGHT_FRAMES = 36;   // "FIGHT!"
-const ROUND_END_FRAMES = 110;
-const BODY_MIN = 58;       // fighters cannot pass through each other
+export const PHASE_TITLE = 'title';
+export const PHASE_INTRO = 'intro';
+export const PHASE_FIGHT = 'fight';
+export const PHASE_ROUND_END = 'roundEnd';
+export const PHASE_MATCH_END = 'matchEnd';
 
-export class Match {
-  constructor() {
-    this.p1 = new Fighter(FIGHTERS.kira, 420, 1);
-    this.p2 = new Fighter(FIGHTERS.bram, 860, -1);
-    this.projectiles = [];
-    this.particles = new Particles();
-    this.cpu = new CpuBrain();
-    this.cpuOn = true;
-    this.phase = 'title'; // title|intro|fight|roundEnd|matchEnd|shot
-    this.round = 1;
-    this.timeLeft = ROUND_TIME;
-    this.phaseFrame = 0;
-    this.clock = 0;
-    this.banner = null;   // { big, sub, until }
-    this.winner = null;
-    this.muted = false;
-    this.paused = false;
-    this.effects = {
-      onHit: (victim, attacker, dmg, data) => {
-        const hx = attacker.x + attacker.facing * 70;
-        const hy = victim.y - 110;
-        this.particles.spark(hx, hy, '#ffd23e', 16, 7);
-        this.particles.damageNumber(hx, hy - 30, `-${dmg}`);
-        this.particles.addShake(5);
-        this.particles.addHitstop(data.hitstop);
-        this.particles.dust(victim.x, GROUND_Y, 4);
-      },
-      onBlock: (victim, attacker) => {
-        const hx = attacker.x + attacker.facing * 62;
-        this.particles.spark(hx, victim.y - 115, '#9fd8ff', 8, 4);
-        this.particles.addHitstop(2);
-        this.particles.addShake(2);
-      },
-      onKo: (victim, attacker, dmg) => {
-        this.particles.spark(victim.x, victim.y - 100, '#ff5a3c', 30, 10);
-        this.particles.ring(victim.x, victim.y - 80, '#ffd23e');
-        this.particles.addShake(14);
-        this.particles.addHitstop(10);
-        sfx.ko();
-      },
-      onProjectileHit: (proj) => {
-        this.particles.spark(proj.x, proj.y, proj.color, 18, 8);
-        this.particles.addShake(4);
-      },
-    };
-  }
+const INTRO_FRAMES = 78;
+const FIGHT_BANNER_FRAMES = 34;
+const ROUND_END_FRAMES = 150;
+const SPAWN_P1_X = 400;
+const SPAWN_P2_X = 824;
 
-  startMatch() {
-    this.p1.roundsWon = 0;
-    this.p2.roundsWon = 0;
-    this.round = 1;
-    this.winner = null;
-    this.startRound();
-    sfx.bell();
-  }
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.width && a.x + a.width > b.x
+    && a.y < b.y + b.height && a.y + a.height > b.y;
+}
 
-  startRound() {
-    this.p1.resetRound(420, 1);
-    this.p2.resetRound(860, -1);
-    this.projectiles = [];
-    this.timeLeft = ROUND_TIME;
-    this.phase = 'intro';
-    this.phaseFrame = 0;
-    this.banner = { big: `ROUND ${this.round}`, sub: 'first to 2 rounds wins', until: INTRO_FRAMES };
-    this.cpu.reset();
-  }
+export function createMatch(audio) {
+  return {
+    audio,
+    phase: PHASE_TITLE,
+    fighters: [createFighter(FIGHTERS.kira, 0), createFighter(FIGHTERS.bram, 1)],
+    projectiles: createProjectiles(),
+    particles: createParticles(),
+    cpu: createCpu(),
+    cpuEnabled: false,
+    roundNum: 1,
+    timerFrames: ROUND_TIME_SECONDS * 60,
+    phaseT: 0,
+    banner: null,
+    hitstop: 0,
+    shakeT: 0,
+    shakeMag: 0,
+    time: 0,
+    winner: null,
+    roundWinner: null,
+    drawRound: false,
+  };
+}
 
-  spawnProjectile(fighter) {
-    const dir = fighter.facing;
-    const proj = new Projectile(
-      fighter, fighter.x + dir * 66, fighter.y - 118, dir,
-      fighter.def.specialColor, 8,
+function setBanner(match, text, sub, frames) {
+  match.banner = { text, sub: sub || '', t: frames, maxT: frames };
+}
+
+/** Start a fresh match: wins cleared, round 1 begins. */
+export function startMatch(match, cpuEnabled) {
+  match.cpuEnabled = cpuEnabled;
+  match.fighters[0].roundsWon = 0;
+  match.fighters[1].roundsWon = 0;
+  match.roundNum = 1;
+  match.winner = null;
+  match.projectiles.list.length = 0;
+  match.particles.list.length = 0;
+  startRound(match);
+}
+
+/** Set both fighters on their marks and open the round with its banner. */
+export function startRound(match) {
+  resetFighter(match.fighters[0], SPAWN_P1_X, 1);
+  resetFighter(match.fighters[1], SPAWN_P2_X, -1);
+  match.projectiles.list.length = 0;
+  match.timerFrames = ROUND_TIME_SECONDS * 60;
+  match.phase = PHASE_INTRO;
+  match.phaseT = INTRO_FRAMES;
+  match.hitstop = 0;
+  match.shakeT = 0;
+  match.roundWinner = null;
+  match.drawRound = false;
+  setBanner(match, `ROUND ${match.roundNum}`, 'First to two rounds takes the match', INTRO_FRAMES);
+  match.audio.playBell();
+}
+
+/** The round is over: name the winner (or a draw) and show the banner. */
+function endRound(match, winner, reason) {
+  match.phase = PHASE_ROUND_END;
+  match.phaseT = ROUND_END_FRAMES;
+  match.roundWinner = winner;
+  if (winner) {
+    winner.roundsWon += 1;
+    winner.state = STATE_WIN;
+    const loser = match.fighters.find((fighter) => fighter !== winner);
+    if (reason === 'ko') loser.state = STATE_KO;
+    setBanner(
+      match,
+      reason === 'ko' ? 'K.O.!' : 'TIME UP',
+      reason === 'ko'
+        ? `${winner.name} takes round ${match.roundNum}`
+        : `${winner.name} leads on health — round ${match.roundNum}`,
+      ROUND_END_FRAMES,
     );
-    this.projectiles.push(proj);
-    this.particles.ring(proj.x, proj.y, fighter.def.specialColor);
+    if (reason === 'ko') match.audio.playKo();
+    else match.audio.playBell();
+  } else {
+    match.drawRound = true;
+    setBanner(match, 'TIME UP', 'Even on health — the round is a draw', ROUND_END_FRAMES);
+    match.audio.playBell();
+  }
+}
+
+/** Decide the round when the timer hits zero. */
+function timeUp(match) {
+  const [first, second] = match.fighters;
+  if (first.health === second.health) endRound(match, null, 'time');
+  else endRound(match, first.health > second.health ? first : second, 'time');
+}
+
+/**
+ * Apply one hit to `defender` from `attacker`'s `move`. Handles blocking
+ * (chip damage and blockstun), clean hits (hitstop, knockback, launch and
+ * knockdown), meter, sparks, damage numbers and the K.O. that ends a round.
+ */
+function resolveHit(match, attacker, defender, move) {
+  const blocked = defender.blocking
+    && defender.onGround
+    && defender.state !== STATE_KNOCKDOWN
+    && defender.state !== STATE_LAUNCHED
+    && defender.state !== STATE_KO
+    && defender.facing === -attacker.facing;
+  const body = fighterBodyBox(defender);
+  const hitX = attacker.facing > 0 ? body.x + 6 : body.x + body.width - 6;
+  const hitY = body.y + body.height * 0.45;
+
+  if (blocked) {
+    const chip = Math.max(1, Math.round(move.damage * 0.1));
+    defender.health = Math.max(0, defender.health - chip);
+    defender.state = STATE_BLOCKSTUN;
+    defender.stateT = move.blockstun;
+    defender.vx = attacker.facing * 1.5;
+    attacker.meter = Math.min(MAX_METER, attacker.meter + move.damage * 0.3);
+    defender.meter = Math.min(MAX_METER, defender.meter + move.damage * 0.2);
+    spawnBlockSpark(match.particles, hitX, hitY, '#8fd0ff');
+    spawnDamageNumber(match.particles, hitX, hitY - 30, String(chip), '#b8b8c8');
+    match.audio.playBlock();
+    match.hitstop = Math.max(match.hitstop, 2);
+    if (defender.health <= 0) endRound(match, attacker, 'ko');
+    return;
   }
 
-  // Resolve one attacker's strike box against the defender's body.
-  resolveStrike(attacker, defender) {
-    const box = attacker.strikeBox();
-    if (!box || attacker.moveHasHit) return;
-    const top = defender.hurtTop();
-    const overlapsX = box.x1 > defender.x - 32 && box.x0 < defender.x + 32;
-    const overlapsY = box.bottom > top && box.top < defender.y;
-    if (overlapsX && overlapsY) {
-      attacker.moveHasHit = true;
-      defender.takeHit(attacker.move, attacker, this.effects);
-    }
+  defender.health = Math.max(0, defender.health - move.damage);
+  attacker.meter = Math.min(MAX_METER, attacker.meter + move.damage * 0.6);
+  defender.meter = Math.min(MAX_METER, defender.meter + move.damage * 0.4);
+  spawnHitSpark(match.particles, hitX, hitY, move.kind === 'special' ? '#ff8c1a' : '#ffe066');
+  spawnDamageNumber(match.particles, hitX, hitY - 30, String(move.damage), '#ffe066');
+  match.audio.playHit(move.damage);
+  match.hitstop = Math.max(match.hitstop, move.hitstop);
+  if (move.damage >= 10) {
+    match.shakeT = 6;
+    match.shakeMag = move.damage >= 12 ? 5 : 3;
+  }
+  defender.vx = attacker.facing * move.knockback;
+  if (move.launch > 0) {
+    defender.state = STATE_LAUNCHED;
+    defender.vy = -move.launch;
+    defender.onGround = false;
+  } else if (move.knockdown) {
+    defender.state = STATE_KNOCKDOWN;
+    defender.stateT = KNOCKDOWN_FRAMES;
+    spawnDust(match.particles, defender.x + defender.def.width / 2, FIELD.groundY);
+  } else {
+    defender.state = STATE_HITSTUN;
+    defender.stateT = move.hitstun;
+  }
+  if (defender.health <= 0) endRound(match, attacker, 'ko');
+}
+
+/** Keep the fighters from walking through each other. */
+function separateFighters(match) {
+  const [first, second] = match.fighters;
+  if (!first.onGround || !second.onGround) return;
+  const a = fighterBodyBox(first);
+  const b = fighterBodyBox(second);
+  if (a.y + a.height <= b.y || b.y + b.height <= a.y) return;
+  const overlap = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  if (overlap <= 0) return;
+  const push = overlap / 2 + 0.5;
+  if (first.x < second.x) {
+    first.x = Math.max(24, first.x - push);
+    second.x = Math.min(FIELD.width - 24 - second.def.width, second.x + push);
+  } else {
+    first.x = Math.min(FIELD.width - 24 - first.def.width, first.x + push);
+    second.x = Math.max(24, second.x - push);
+  }
+}
+
+function fighterHooks(match) {
+  return {
+    onJump(fighter) {
+      match.audio.playJump();
+      spawnDust(match.particles, fighter.x + fighter.def.width / 2, FIELD.groundY);
+    },
+    onDenied() {
+      match.audio.playDenied();
+    },
+    onSpecialFired(fighter) {
+      const y = fighter.y - fighter.def.height * 0.62;
+      const x = fighter.x + fighter.def.width / 2 + fighter.facing * (fighter.def.width / 2 + 12);
+      spawnFireball(
+        match.projectiles, fighter, x, y, fighter.facing,
+        fighter.def.moves.special.damage,
+        fighter.def.id === 'kira' ? '#ff8c1a' : '#4fa8ff',
+      );
+      match.audio.playFireball();
+    },
+    onLand(fighter) {
+      match.audio.playLand();
+      spawnDust(match.particles, fighter.x + fighter.def.width / 2, FIELD.groundY);
+    },
+  };
+}
+
+/**
+ * Advance the match one fixed step. `input` is the input object with
+ * snapshots() and endStep(); it is only read while a round is being fought.
+ */
+export function updateMatch(match, input) {
+  match.time += 1;
+  if (match.banner && match.banner.t > 0) match.banner.t -= 1;
+  if (match.shakeT > 0) match.shakeT -= 1;
+
+  // A drifting ember every few frames keeps the rooftop alive.
+  if (match.time % 14 === 0) {
+    spawnEmber(match.particles, 60 + Math.random() * (FIELD.width - 120), FIELD.groundY - 10);
   }
 
-  pushBodies() {
-    const a = this.p1, b = this.p2;
-    const gap = b.x - a.x;
-    if (Math.abs(gap) < BODY_MIN && Math.abs(a.y - b.y) < 60) {
-      const push = (BODY_MIN - Math.abs(gap)) / 2;
-      const dir = gap >= 0 ? 1 : -1;
-      a.x = Math.max(STAGE_LEFT + 30, a.x - push * dir);
-      b.x = Math.min(STAGE_RIGHT - 30, b.x + push * dir);
+  switch (match.phase) {
+    case PHASE_TITLE: {
+      for (const fighter of match.fighters) fighter.idlePhase += 0.05;
+      updateParticles(match.particles);
+      return;
     }
-  }
-
-  checkRoundEnd() {
-    if (this.phase !== 'fight') return;
-    const a = this.p1, b = this.p2;
-    let roundWinner = null;
-    let reason = '';
-    if (!a.alive && !b.alive) { roundWinner = a.health === b.health ? null : (a.health > b.health ? a : b); reason = 'DOUBLE K.O.!'; }
-    else if (!a.alive) { roundWinner = b; reason = 'K.O.!'; }
-    else if (!b.alive) { roundWinner = a; reason = 'K.O.!'; }
-    else if (this.timeLeft <= 0) {
-      reason = 'TIME UP';
-      roundWinner = a.health === b.health ? null : (a.health > b.health ? a : b);
+    case PHASE_INTRO: {
+      match.phaseT -= 1;
+      updateParticles(match.particles);
+      if (match.phaseT <= 0) {
+        match.phase = PHASE_FIGHT;
+        setBanner(match, 'FIGHT!', '', FIGHT_BANNER_FRAMES);
+        match.audio.playBell();
+      }
+      return;
     }
-    if (!roundWinner && reason === '') return;
-    if (roundWinner) {
-      roundWinner.roundsWon++;
-      roundWinner.state = 'win';
-      roundWinner.stateFrame = 0;
-      if (roundWinner.roundsWon >= ROUNDS_TO_WIN) {
-        this.winner = roundWinner;
-        this.phase = 'matchEnd';
-        this.phaseFrame = 0;
-        this.banner = { big: reason === 'TIME UP' ? 'TIME UP' : 'K.O.!', sub: `${roundWinner.name} WINS THE MATCH`, until: Infinity };
-        sfx.roundWin();
+    case PHASE_FIGHT: {
+      match.timerFrames -= 1;
+      if (match.timerFrames <= 0) {
+        timeUp(match);
+        updateParticles(match.particles);
         return;
       }
-    }
-    this.phase = 'roundEnd';
-    this.phaseFrame = 0;
-    this.banner = {
-      big: reason,
-      sub: roundWinner ? `${roundWinner.name} takes round ${this.round}` : 'a draw — replay the round',
-      until: ROUND_END_FRAMES,
-    };
-    if (roundWinner) sfx.roundWin();
-  }
-
-  update(input1, input2) {
-    this.clock++;
-    if (this.phase === 'shot') {
-      // Staged screenshot: only particles animate.
-      this.particles.update();
-      return;
-    }
-    if (this.phase === 'title' || this.paused) {
-      this.particles.update();
-      return;
-    }
-    // Hitstop freezes the world but not the particles' own clock.
-    if (!this.particles.update()) return;
-
-    this.phaseFrame++;
-    if (this.phase === 'intro') {
-      if (this.phaseFrame >= INTRO_FRAMES) {
-        this.phase = 'fight';
-        this.phaseFrame = 0;
-        this.banner = { big: 'FIGHT!', sub: '', until: FIGHT_FRAMES };
-        sfx.bell();
+      // Hitstop freezes the fighters and the fireballs, not the clock.
+      if (match.hitstop > 0) {
+        match.hitstop -= 1;
+        return;
       }
-      this.idleUpdate();
-      return;
-    }
-    if (this.phase === 'roundEnd') {
-      this.idleUpdate();
-      if (this.phaseFrame >= ROUND_END_FRAMES) {
-        this.round++;
-        this.startRound();
-      }
-      return;
-    }
-    if (this.phase === 'matchEnd') {
-      this.idleUpdate();
-      return;
-    }
+      const snapshots = input.snapshots();
+      const hooks = fighterHooks(match);
+      const p2 = match.cpuEnabled
+        ? decideCpuInput(match.cpu, match.fighters[1], match.fighters[0], match.projectiles)
+        : snapshots[1];
+      updateFighter(match.fighters[0], snapshots[0], match.fighters[1], hooks);
+      updateFighter(match.fighters[1], p2, match.fighters[0], hooks);
+      input.endStep();
+      separateFighters(match);
 
-    // Fight phase.
-    if (this.phaseFrame % 60 === 0) this.timeLeft--;
-    const in2 = this.cpuOn ? this.cpu.decide(this.p2, this.p1, this.clock, this.projectiles) : input2;
-    this.p1.update(input1, this.p2, this);
-    this.p2.update(in2, this.p1, this);
-    this.pushBodies();
-    this.resolveStrike(this.p1, this.p2);
-    this.resolveStrike(this.p2, this.p1);
-
-    // Projectiles: move, clash, hit.
-    for (const proj of this.projectiles) proj.update(proj.owner === this.p1 ? this.p2 : this.p1, this.effects);
-    for (let i = 0; i < this.projectiles.length; i++) {
-      for (let j = i + 1; j < this.projectiles.length; j++) {
-        const a = this.projectiles[i], b = this.projectiles[j];
-        if (a.owner !== b.owner && Math.abs(a.x - b.x) < 34 && Math.abs(a.y - b.y) < 40) {
-          a.dead = b.dead = true;
-          this.particles.spark((a.x + b.x) / 2, (a.y + b.y) / 2, '#ffffff', 20, 8);
-          this.particles.ring((a.x + b.x) / 2, (a.y + b.y) / 2, '#ffd23e');
+      // Melee hits: an active attack box overlapping the other fighter.
+      for (let a = 0; a < 2; a += 1) {
+        if (match.phase !== PHASE_FIGHT) break;
+        const attacker = match.fighters[a];
+        const defender = match.fighters[1 - a];
+        if (attacker.moveHitDone || defender.invulnT > 0) continue;
+        const box = fighterAttackBox(attacker);
+        if (!box) continue;
+        if (boxesOverlap(box, fighterBodyBox(defender))) {
+          attacker.moveHitDone = true;
+          resolveHit(match, attacker, defender, attacker.move);
         }
       }
-    }
-    this.projectiles = this.projectiles.filter((p) => !p.dead);
-    this.checkRoundEnd();
-  }
 
-  // During intro / round-end / match-end the fighters idle (or hold win/KO).
-  idleUpdate() {    for (const f of [this.p1, this.p2]) {
-      f.stateFrame++;
-      if (f.state === 'win' || f.state === 'ko') continue;
-      if (f.state !== 'idle') { f.state = 'idle'; f.move = null; }
-      f.walkPhase += 0.02;
+      // Fireballs: clashes and fighter hits.
+      if (match.phase === PHASE_FIGHT) {
+        updateProjectiles(match.projectiles, match.fighters, {
+          onClash(x, y) {
+            spawnClashBurst(match.particles, x, y);
+            match.audio.playClash();
+            match.shakeT = 5;
+            match.shakeMag = 3;
+          },
+          onFighterHit(fireball, fighter) {
+            if (fighter.invulnT > 0) return;
+            resolveHit(match, fireball.owner, fighter, fireball.owner.def.moves.special);
+          },
+        });
+      }
+      updateParticles(match.particles);
+      return;
     }
+    case PHASE_ROUND_END: {
+      match.phaseT -= 1;
+      updateParticles(match.particles);
+      if (match.phaseT <= 0) {
+        const winner = match.fighters.find((fighter) => fighter.roundsWon >= ROUNDS_TO_WIN);
+        if (winner) {
+          match.phase = PHASE_MATCH_END;
+          match.winner = winner;
+          setBanner(match, `${winner.name} WINS!`, 'Press R to rematch — Enter for the title screen', 3600);
+          match.audio.playBell();
+        } else {
+          if (!match.drawRound) match.roundNum += 1;
+          startRound(match);
+        }
+      }
+      return;
+    }
+    case PHASE_MATCH_END: {
+      updateParticles(match.particles);
+      return;
+    }
+    default:
+      return;
   }
+}
+
+/** Seconds left on the round timer, rounded up for the HUD. */
+export function timerSeconds(match) {
+  return Math.max(0, Math.ceil(match.timerFrames / 60));
 }
